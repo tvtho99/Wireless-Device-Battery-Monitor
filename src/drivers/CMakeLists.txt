@@ -7,11 +7,18 @@ set(WB_PORTABLE_DRIVERS
     logitech.cpp
     razer.cpp
     steelseries.cpp
+    roccat.cpp
     corsair.cpp
     hyperx.cpp
     playstation.cpp
     coolermaster.cpp
-    finalmouse.cpp)
+    finalmouse.cpp
+    zebronics.cpp
+    keychron.cpp
+    ninjutso.cpp
+    rapoo.cpp
+    lamzu.cpp
+    aula.cpp)
 
 list(TRANSFORM WB_PORTABLE_DRIVERS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 

@@ -15,8 +15,14 @@
 #include <algorithm>
 #include <cwctype>
 #include <optional>
+#include <set>
 
 namespace {
+
+// Products that HID++ has reported a battery for in this session. They stay claimed when a later
+// read fails (a sleepy Bluetooth keyboard can miss one), so PollBluetooth does not list the same
+// device a second time under its Windows container id; the HID++ entry's grace period covers the gap.
+std::set<USHORT> g_hidppSeen;
 
 constexpr BYTE kSwId = 0x0D;  // our software id; replies to other apps (G HUB, Options+) carry theirs
 
@@ -35,9 +41,10 @@ public:
     bool hasLong() const { return hasLong_; }
 
     // Sends a request and waits for its reply. Returns 1 = reply (params in `p`), 0 = error reply
-    // (code in `err`), -1 = no answer.
+    // (code in `err`), -1 = no answer. `timedOut` distinguishes an exhausted reply wait from a failed send.
     int Request(BYTE idx, BYTE b2, BYTE b3, std::initializer_list<BYTE> params, std::vector<BYTE>& p, BYTE& err,
-                bool forceShort = false, int timeoutMs = 500) {
+                bool forceShort = false, int timeoutMs = 500, bool* timedOut = nullptr) {
+        if (timedOut) *timedOut = false;
         bool useLong = hasLong_ && !forceShort;
         if (!useLong && !hasShort_) return -1;
         std::vector<BYTE> msg(useLong ? 20 : 7, 0);
@@ -68,6 +75,7 @@ public:
                 }
             }
         }
+        if (timedOut) *timedOut = true;
         return -1;
     }
 
@@ -284,6 +292,9 @@ bool PollLogitechDevice(PollContext& ctx, USHORT pid, const std::vector<const Hi
         indices = { 1, 2, 3, 4, 5, 6 };
 
     bool any = false;
+    // C534 keyboards can take over a second to wake (issue #4116). Allow one extra
+    // ping per physical receiver per poll, not per slot, to bound the added latency.
+    bool wakeRetryAvailable = pid == 0xC534;
     for (BYTE idx : indices) {
         DeviceStatus s;
         s.key = L"logi:" + Hex4(pid) + suffix + L":" + std::to_wstring(idx);
@@ -296,7 +307,14 @@ bool PollLogitechDevice(PollContext& ctx, USHORT pid, const std::vector<const Hi
         // latency on the initial ping when idle, whereas empty or offline receiver slots immediately
         // return a 0x8F error from the receiver in ~20 ms.
         int pingTimeoutMs = (idx == 0xFF) ? 400 : 1000;
-        int r = h.Request(idx, 0x00, 0x10 | kSwId, { 0, 0, 0x5A }, p, err, false, pingTimeoutMs);
+        bool timedOut = false;
+        int r = h.Request(idx, 0x00, 0x10 | kSwId, { 0, 0, 0x5A }, p, err, false, pingTimeoutMs, &timedOut);
+        if (idx != 0xFF && wakeRetryAvailable && r == -1 && timedOut) {
+            wakeRetryAvailable = false;
+            // A second ping to an already waking keyboard usually answers within 200 ms.
+            // Keep the existing 1000 ms reply window; never retry explicit receiver errors.
+            r = h.Request(idx, 0x00, 0x10 | kSwId, { 0, 0, 0x5A }, p, err, false, pingTimeoutMs);
+        }
         bool found = false;
         if (r == 1 && p.size() >= 3 && p[0] >= 2) {
             ReadNameAndType20(h, idx, s);
@@ -306,7 +324,8 @@ bool PollLogitechDevice(PollContext& ctx, USHORT pid, const std::vector<const Hi
                 s.key = L"logi:unit:" + unit;
                 // Unplugging the cable hands a receiver device back to its receiver; keep the
                 // entry for a minute so it does not blink out while the link comes back.
-                if (idx == 0xFF) s.graceSec = 60;
+                // Over Bluetooth a sleeping device misses reads for minutes, like on a receiver.
+                if (idx == 0xFF) s.graceSec = bluetooth ? 1800 : 60;
             }
             if (found && s.kind == DeviceKind::Other && longs.size() && longs[0]->page() == 0xFF43) s.kind = DeviceKind::Headset;
         } else if (r == 0 && err == 0x01) {  // "invalid sub id": a HID++ 1.0 device
@@ -355,6 +374,7 @@ void PollLogitech(PollContext& ctx) {
             std::wstring suffix = g ? L"#" + std::to_wstring(g + 1) : L"";
             if (PollLogitechDevice(ctx, pid, shorts, longs, suffix)) any = true;
         }
-        if (any) ctx.Claim(vid, pid);
+        if (any) g_hidppSeen.insert(pid);
+        if (any || g_hidppSeen.count(pid)) ctx.Claim(vid, pid);
     }
 }

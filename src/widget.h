@@ -12,6 +12,9 @@ struct WidgetItem {
     DeviceKind kind = DeviceKind::Other;
     int  percent  = -1;     // -1 = unknown
     std::wstring text;      // shown instead of the percentage when set (coarse levels like "Low")
+    int  budLeft  = -1;     // earbuds: each one's level, drawn as "[left bud] 80 [right bud] 75" (-1 = none)
+    int  budRight = -1;
+    int  budCase  = -1;     // the charging case, drawn after the buds when known
     bool charging = false;
     bool full     = false;  // on power and fully charged: a green check mark instead of the bolt
     bool dim      = false;  // asleep / stale value
@@ -34,25 +37,32 @@ namespace widget {
 // Experimental MyDockFinder host (PR #251): the strip follows MyFinder's right-hand system indicators
 // instead of sitting on the Windows taskbar. Destroys the current strip; Create() makes the new one.
 void SetMyFinder(bool on);
+bool HasMyFinder();
 // The Segoe Fluent Icons glyph the strip uses for a kind of device (also used by the menu).
 wchar_t DeviceGlyph(DeviceKind kind, bool bluetooth);
-// Creates the widget on the primary taskbar. Clicks are reported by posting `clickMsg` to `notifyWnd`.
+// Creates the widget on the primary taskbar. Clicks are reported by posting `clickMsg` to `notifyWnd`,
+// with wParam = 1 + the index of the device left-clicked, or 0 for the menu.
 bool Create(HINSTANCE inst, HWND notifyWnd, UINT clickMsg, bool lightTheme);
 void Destroy();
 bool Alive();
-void SetItems(const std::vector<WidgetItem>& items, const std::wstring& tooltip);
-// The card shown when the mouse rests on a device (on by default), and its 24-hour chart (on by default).
-// With the card off, the summary is shown as a plain tooltip instead.
-void SetCardOptions(bool card, bool chart);
+// `summary`: every device's level as text, the strip's window name (read by screen readers).
+void SetItems(const std::vector<WidgetItem>& items, const std::wstring& summary);
+// The 24-hour chart in the card shown when the mouse rests on a device (on by default).
+void SetCardChart(bool chart);
 void SetLightTheme(bool light);
 // Draws a rounded plate in the taskbar's colours behind the text (kept across Create/Destroy).
 void SetBackground(bool on);
-// Icon above the percentage instead of beside it, when the taskbar is tall enough (kept across Create/Destroy).
-void SetStacked(bool on);
 // Include '%' after numeric battery levels (kept across Create/Destroy).
 void SetShowPercentSign(bool on);
-// Device icon inside a ring that fills with the charge, instead of icon + percentage (kept across Create/Destroy).
-void SetRingStyle(bool on);
+// How each device is drawn (kept across Create/Destroy):
+//  * Icon: icon + percentage in one row
+//  * CompactPercent: icon above the percentage (no level bar), narrower; only where the taskbar is tall
+//    enough, else Icon
+//  * CompactBar: the same with the level bar only, no number (a level that is not a number still shows as text)
+//  * Ring: the device icon inside a ring that fills with the charge; one-row taskbars only, else Icon
+// The values are stored in the settings.
+enum class Style { Icon = 0, CompactPercent = 1, Ring = 2, CompactBar = 3 };
+void SetStyle(Style style);
 // Small wireless mark after the level of devices on a 2.4 GHz receiver (kept across Create/Destroy).
 void SetConnectionIcons(bool on);
 // The strip's content as one line of text (glyphs from Segoe Fluent Icons), for `--text`.

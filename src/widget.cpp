@@ -1,11 +1,14 @@
 #include "widget.h"
+
+#include <cctype>
+#include <cstdlib>
+#include <iterator>
 #include "myfinder_layout.h"
 #include "../native/composition_surface.h"
 #include "../native/finder_order_guard.h"
 
 #include "i18n.h"
 
-#include <commctrl.h>
 #include <uiautomation.h>
 #include <algorithm>
 #include <climits>
@@ -13,14 +16,13 @@
 
 namespace {
 
-HWND g_wnd, g_taskbar, g_tip, g_notify, g_rebar;
-bool g_cardOn = true, g_chartOn = true;  // hover card and its 24-hour chart (menu options); card off = plain tooltip
+HWND g_wnd, g_taskbar, g_notify, g_rebar;
+bool g_chartOn = true;  // the hover card's 24-hour chart (menu option)
 UINT g_clickMsg;
 bool g_light, g_hover;
 bool g_background;  // opaque rounded plate behind the text, for transparent / restyled taskbars
-bool g_stacked;     // icon above the percentage (menu option, PR #525)
 bool g_showPercentSign = true;  // '%' after numeric levels (menu option, PR #1386)
-bool g_ringStyle;   // device icon inside a ring that fills with the charge (menu option, PR #110)
+widget::Style g_style = widget::Style::Icon;  // icon + %, compact (icon above %, PR #525) or ring (PR #110)
 bool g_animateCharging;  // charging icons fill green in a loop (menu option, PR #2463)
 bool g_connectionIcons;  // wireless mark after 2.4 GHz devices' levels (menu option, PR #2277)
 bool g_vertical;    // the primary taskbar is docked left or right: one block per device, stacked (PR #321)
@@ -589,17 +591,6 @@ bool FarLeftX(HWND bar, int width, int& x) {
     return ok;
 }
 
-void ApplyTipTheme() {
-    if (!g_tip) return;
-    using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
-    static HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    static auto setTheme = ux ? (SetWindowThemeFn)GetProcAddress(ux, "SetWindowTheme") : nullptr;
-    if (setTheme) {
-        setTheme(g_tip, g_light ? L"Explorer" : L"DarkMode_Explorer", nullptr);
-        SendMessageW(g_tip, WM_THEMECHANGED, 0, 0);
-    }
-}
-
 wchar_t Glyph(DeviceKind k, bool bluetooth) {
     switch (k) {
         case DeviceKind::Headset:  return 0xE7F6;  // Headphone
@@ -612,6 +603,7 @@ wchar_t Glyph(DeviceKind k, bool bluetooth) {
         default:                   return bluetooth ? 0xE702 : 0xE772;  // Bluetooth / Devices
     }
 }
+constexpr int kLowBuds = 15;                 // an earbud at or below this is drawn red
 constexpr wchar_t kBolt = 0xE945;            // LightningBolt
 constexpr wchar_t kCheck = 0xE73E;           // CheckMark, in place of the bolt once fully charged
 constexpr wchar_t kWifi = 0xE701;            // Wifi: device on a 2.4 GHz receiver (PR #2277)
@@ -737,7 +729,8 @@ Mask Halo(const Mask& m, int r) {
 
 // One drawn piece of the strip. Normal pieces follow each other from left to right. A piece with an
 // `anchor` (index of an earlier piece) is a caption: drawn over that piece, `bx`/`by` from its top-left
-// corner, and taking no room of its own. Branded devices add a glow behind the glyph and a level bar.
+// corner, and taking no room of its own. Every level gets a thin bar under it; branded devices add a glow
+// behind the glyph.
 struct Piece {
     Mask m;
     Rgb color;
@@ -745,7 +738,7 @@ struct Piece {
     int gapAfter;
     int anchor = -1;
     int bx = 0, by = 0;
-    int barPct = -1;  // >= 0: thin level bar under the text (branded devices)
+    int barPct = -1;  // >= 0: thin level bar under the text
     Rgb barColor{};
     Mask halo;        // glow drawn behind the glyph (branded devices)
     int haloR = 0, haloAlpha = 0;
@@ -754,20 +747,22 @@ struct Piece {
     int item = -1;    // index in g_items of the device this piece belongs to (finds the device under the mouse)
 };
 
-// Coverage masks for a ring of diameter d (PR #110): the full circle (track) and the arc that starts at
-// 12 o'clock and runs clockwise over `fraction` of it. 3x3 supersampled for smooth edges.
-void RingMasks(int d, double stroke, double fraction, Mask& track, Mask& arc) {
+// Coverage masks for a ring of diameter d (PR #110) in a w x h mask, centred in it: the full circle (track)
+// and the arc that starts at 12 o'clock and runs clockwise over `fraction` of it. 3x3 supersampled for smooth
+// edges. A mask one pixel larger than d puts the centre on a half pixel, to match an icon of odd size.
+void RingMasks(int w, int h, int d, double stroke, double fraction, Mask& track, Mask& arc) {
     const double kTwoPi = 6.283185307179586;
-    track.w = track.h = arc.w = arc.h = d;
-    track.a.assign((size_t)d * d, 0);
-    arc.a.assign((size_t)d * d, 0);
-    double R = d / 2.0, inner = R - stroke;
-    for (int y = 0; y < d; y++)
-        for (int x = 0; x < d; x++) {
+    track.w = arc.w = w;
+    track.h = arc.h = h;
+    track.a.assign((size_t)w * h, 0);
+    arc.a.assign((size_t)w * h, 0);
+    double R = d / 2.0, inner = R - stroke, cx = w / 2.0, cy = h / 2.0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
             int t = 0, a = 0;
             for (int sy = 0; sy < 3; sy++)
                 for (int sx = 0; sx < 3; sx++) {
-                    double px = x + (sx + 0.5) / 3 - R, py = y + (sy + 0.5) / 3 - R;
+                    double px = x + (sx + 0.5) / 3 - cx, py = y + (sy + 0.5) / 3 - cy;
                     double r = std::sqrt(px * px + py * py);
                     if (r > R || r < inner) continue;
                     t++;
@@ -775,10 +770,165 @@ void RingMasks(int d, double stroke, double fraction, Mask& track, Mask& arc) {
                     if (ang < 0) ang += kTwoPi;
                     if (ang <= fraction * kTwoPi) a++;
                 }
-            track.a[(size_t)y * d + x] = (BYTE)(t * 255 / 9);
-            arc.a[(size_t)y * d + x] = (BYTE)(a * 255 / 9);
+            track.a[(size_t)y * w + x] = (BYTE)(t * 255 / 9);
+            arc.a[(size_t)y * w + x] = (BYTE)(a * 255 / 9);
         }
 }
+
+// Earbud and charging case icons for the strip, drawn from SVG path data (24 x 24 view box) taken from
+// SVG Repo (svgrepo.com, "airpod" icons). Only absolute / relative M L H V C Z are needed.
+struct SvgPath { const char* d; bool evenOdd; };
+const SvgPath kBudIcon[] = {
+    { "M8.44868 7.31623C8.62333 6.79228 8.34017 6.22596 7.81623 6.05132C7.29228 5.87667 6.72596 6.15983 6.55132 6.68377"
+      "C6.15834 7.86271 6.15834 9.13729 6.55132 10.3162C6.72596 10.8402 7.29228 11.1233 7.81623 10.9487"
+      "C8.34017 10.774 8.62333 10.2077 8.44868 9.68377C8.19255 8.91537 8.19255 8.08463 8.44868 7.31623Z", false },
+    { "M10 1.41364C5.60944 1.41364 3.00002 4.67876 3 8.12657L3 8.81363C3 9.63731 3.22822 10.7535 3.47829 11.7668"
+      "C3.71454 12.7241 3.99547 13.6851 4.20017 14.3853L4.25179 14.562C4.68481 16.0458 6.04757 19.6526 6.57233 20.9428"
+      "C7.13504 22.3264 8.68364 22.974 10.0764 22.6314C11.751 22.2194 12.7892 20.4893 12.1281 18.8413"
+      "C11.763 17.9311 11.0079 15.923 10.4863 14.4234C10.6197 14.4288 10.7539 14.4315 10.8889 14.4315"
+      "C12.8588 14.4315 14.6852 13.8569 16.0882 12.8768C16.9121 13.4987 18.0733 13.6591 19.0991 13.0816L20.3443 12.3806"
+      "C21.3671 11.8048 22 10.7223 22 9.54854V6.38784C22 5.21412 21.3671 4.13158 20.3443 3.55578L19.0991 2.85473"
+      "C17.9528 2.20942 16.6373 2.48556 15.8124 3.29744C14.1944 2.15558 12.087 1.41364 10 1.41364Z"
+      "M17 8.95455C17 8.95305 17 8.95159 17 8.95017L17 5.24832C17.002 4.67619 17.6188 4.31654 18.1179 4.59754"
+      "L19.3632 5.29859C19.7566 5.52005 20 5.93641 20 6.38784V9.54854C20 9.99997 19.7566 10.4163 19.3632 10.6378"
+      "L18.1179 11.3388C17.618 11.6203 17 11.259 17 10.6853V8.95455Z"
+      "M15 5.2458V5.18677C13.6675 4.12647 11.7976 3.41364 10 3.41364C6.78133 3.41364 5.00001 5.71479 5 8.12657"
+      "L5 8.81364C5 9.36719 5.16871 10.2692 5.42004 11.2876C5.64555 12.2015 5.91498 13.1233 6.12083 13.8275"
+      "L6.1717 14.0016C6.57441 15.3816 7.90433 18.9092 8.42496 20.1894C8.56712 20.5389 9.04512 20.8255 9.59859 20.6893"
+      "C10.2206 20.5363 10.4326 19.9865 10.2719 19.5859C9.76838 18.3308 8.50607 14.9498 8.11549 13.6114"
+      "C7.88932 12.8363 8.57289 12.1248 9.33928 12.2791C9.83188 12.3782 10.3512 12.4315 10.8889 12.4315"
+      "C12.4237 12.4315 13.7983 11.9982 14.8293 11.3145L14.8341 11.2846C14.87 11.0547 14.9015 10.7407 14.9272 10.4018"
+      "C14.9782 9.72944 14.9996 9.05775 15 8.95302V5.25109C15 5.24933 15 5.24756 15 5.2458Z", true },
+};
+const SvgPath kCaseIcon[] = {
+    { "M15.1199 22.75H8.87988C4.84988 22.75 2.43988 21.96 1.99988 17.91C1.91988 17.33 1.87988 16.64 1.87988 15.75V8.25"
+      "C1.87988 7.39 1.91988 6.68 1.99988 6.08C2.45988 2.02 4.76988 1.25 8.88988 1.25H15.1399"
+      "C19.2599 1.25 21.5799 2.02 22.0199 6.1C22.1199 6.77 22.1399 7.53 22.1399 8.25V15.75"
+      "C22.1399 16.62 22.0999 17.31 22.0199 17.93C21.5599 21.98 19.2399 22.75 15.1199 22.75Z"
+      "M8.87988 2.75C4.62988 2.75 3.76988 3.67 3.47988 6.26C3.39988 6.81 3.36988 7.46 3.36988 8.25V15.75"
+      "C3.36988 16.57 3.40988 17.19 3.47988 17.72C3.76988 20.33 4.61988 21.25 8.87988 21.25H15.1199"
+      "C19.3699 21.25 20.2299 20.33 20.5199 17.75C20.5899 17.2 20.6299 16.55 20.6299 15.75V8.25"
+      "C20.6299 7.59 20.6199 6.89 20.5299 6.29C20.2399 3.67 19.3899 2.75 15.1299 2.75H8.87988Z", false },
+    { "M21.2299 9.67001H17.1299C16.7199 9.67001 16.3799 9.33001 16.3799 8.92001C16.3799 8.51001 16.7199 8.17001 17.1299 8.17001"
+      "H21.2299C21.6399 8.17001 21.9799 8.51001 21.9799 8.92001C21.9799 9.33001 21.6399 9.67001 21.2299 9.67001Z", false },
+    { "M6.87002 9.67001H2.77002C2.36002 9.67001 2.02002 9.33001 2.02002 8.92001C2.02002 8.51001 2.36002 8.17001 2.77002 8.17001"
+      "H6.87002C7.28002 8.17001 7.62002 8.51001 7.62002 8.92001C7.62002 9.33001 7.28002 9.67001 6.87002 9.67001Z", false },
+    { "M15.0801 11.72H8.92012C8.17012 11.72 7.45012 11.42 6.93012 10.88C6.41012 10.38 6.12012 9.67 6.12012 8.92"
+      "C6.12012 7.38 7.38012 6.12 8.92012 6.12H15.0701C15.8201 6.12 16.5401 6.43 17.0601 6.96"
+      "C17.5801 7.47 17.8801 8.17 17.8801 8.92C17.8801 10.46 16.6201 11.72 15.0801 11.72Z"
+      "M8.92012 7.62C8.20012 7.62 7.62012 8.2 7.62012 8.92C7.62012 9.27 7.75012 9.58999 7.99012 9.81999"
+      "C8.24012 10.08 8.57012 10.22 8.92012 10.22H15.0801C15.8001 10.22 16.3801 9.64 16.3801 8.92"
+      "C16.3801 8.58 16.2401 8.26 16.0001 8.02C15.7501 7.76 15.4201 7.62 15.0701 7.62H8.92012Z", false },
+};
+
+struct Edge { double x0, y0, x1, y1; };
+
+// Flattens SVG path data into straight edges (curves split into 16 segments).
+std::vector<Edge> FlattenSvg(const char* d) {
+    std::vector<Edge> e;
+    double x = 0, y = 0, sx = 0, sy = 0;
+    char cmd = 0;
+    const char* p = d;
+    auto num = [&](double& v) {
+        while (*p == ' ' || *p == ',') p++;
+        char* end = nullptr;
+        v = strtod(p, &end);
+        bool ok = end != p;
+        p = end;
+        return ok;
+    };
+    auto line = [&](double nx, double ny) { e.push_back({ x, y, nx, ny }); x = nx; y = ny; };
+    for (;;) {
+        while (*p == ' ' || *p == ',') p++;
+        if (!*p) break;
+        if (isalpha((unsigned char)*p)) cmd = *p++;
+        bool rel = islower((unsigned char)cmd) != 0;
+        double ox = rel ? x : 0, oy = rel ? y : 0;
+        double a[6];
+        switch (toupper((unsigned char)cmd)) {
+            case 'M':
+                if (!num(a[0]) || !num(a[1])) return e;
+                x = sx = ox + a[0]; y = sy = oy + a[1];
+                cmd = rel ? 'l' : 'L';  // further pairs are lines
+                break;
+            case 'L':
+                if (!num(a[0]) || !num(a[1])) return e;
+                line(ox + a[0], oy + a[1]);
+                break;
+            case 'H':
+                if (!num(a[0])) return e;
+                line(ox + a[0], y);
+                break;
+            case 'V':
+                if (!num(a[0])) return e;
+                line(x, oy + a[0]);
+                break;
+            case 'C': {
+                for (double& v : a) if (!num(v)) return e;
+                double x0 = x, y0 = y;
+                for (int i = 1; i <= 16; i++) {
+                    double t = i / 16.0, u = 1 - t;
+                    double bx = u * u * u * x0 + 3 * u * u * t * (ox + a[0]) + 3 * u * t * t * (ox + a[2]) + t * t * t * (ox + a[4]);
+                    double by = u * u * u * y0 + 3 * u * u * t * (oy + a[1]) + 3 * u * t * t * (oy + a[3]) + t * t * t * (oy + a[5]);
+                    line(bx, by);
+                }
+                break;
+            }
+            case 'Z':
+                line(sx, sy);
+                break;
+            default:
+                return e;
+        }
+    }
+    return e;
+}
+
+// Coverage mask of an icon made of SVG paths in a 24 x 24 view box, `size` pixels square before it is
+// cropped to its ink. `mirror` flips it left to right (the other earbud). 4x4 supersampled.
+Mask SvgMask(const SvgPath* paths, size_t count, int size, bool mirror) {
+    std::vector<std::pair<std::vector<Edge>, bool>> shapes;
+    for (size_t i = 0; i < count; i++) shapes.push_back({ FlattenSvg(paths[i].d), paths[i].evenOdd });
+    double scale = size / 24.0;
+    std::vector<BYTE> full((size_t)size * size, 0);
+    for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++) {
+            int c = 0;
+            for (int sy = 0; sy < 4; sy++)
+                for (int sxi = 0; sxi < 4; sxi++) {
+                    double px = (x + (sxi + 0.5) / 4) / scale, py = (y + (sy + 0.5) / 4) / scale;
+                    if (mirror) px = 24 - px;
+                    bool in = false;
+                    for (const auto& sh : shapes) {
+                        int wind = 0;
+                        for (const Edge& g : sh.first) {
+                            if ((g.y0 <= py) == (g.y1 <= py)) continue;
+                            double ix = g.x0 + (py - g.y0) * (g.x1 - g.x0) / (g.y1 - g.y0);
+                            if (ix > px) wind += g.y1 > g.y0 ? 1 : -1;
+                        }
+                        if (sh.second ? (wind & 1) : wind != 0) { in = true; break; }
+                    }
+                    if (in) c++;
+                }
+            full[(size_t)y * size + x] = (BYTE)(c * 255 / 16);
+        }
+    Mask m;
+    int x0 = size, y0 = size, x1 = -1, y1 = -1;
+    for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+            if (full[(size_t)y * size + x]) { x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
+    if (x1 < 0) return m;
+    m.w = x1 - x0 + 1;
+    m.h = y1 - y0 + 1;
+    m.a.resize((size_t)m.w * m.h);
+    for (int y = 0; y < m.h; y++)
+        for (int x = 0; x < m.w; x++) m.a[(size_t)y * m.w + x] = full[(size_t)(y0 + y) * size + x0 + x];
+    return m;
+}
+
+// The left earbud is drawn as in the SVG (ear tip pointing right); the right one is its mirror image.
+Mask EarbudMask(int h, bool right) { return SvgMask(kBudIcon, std::size(kBudIcon), h, right); }
+Mask CaseMask(int h) { return SvgMask(kCaseIcon, std::size(kCaseIcon), h, false); }
 
 // Three arrangements of the same pieces:
 //  * normal: "[icon] 30%  [icon] 93%" in one row (unchanged default)
@@ -796,8 +946,8 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     HFONT text = MakeFont(Px(13), FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI", Px(12));
     HFONT caption = MakeFont(std::max(8, Px(7)), FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");  // never under 8 px
     // Ring style (PR #110) is drawn in the normal one-row layout only; stacked and vertical keep the text.
-    const bool ring = g_ringStyle && !g_stacked && barH <= barW;
-    HFONT ringIcons = ring ? MakeFont(Px(11), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets") : nullptr;
+    const bool ring = g_style == widget::Style::Ring && barH <= barW;
+    HFONT ringIcons = ring ? MakeFont(Px(14), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets") : nullptr;  // ~60% of the space inside the ring
 
     std::vector<Piece> out;
     struct Slot { int icon, label, bolt; };  // indices of one device's pieces
@@ -806,21 +956,28 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     for (size_t i = 0; i < g_items.size(); i++) {
         const auto& it = g_items[i];
         int a = it.dim ? 120 : 255;
+        bool branded = it.accent != Accent::None;
+        BrandColor bc = AccentColor(it.accent, g_light);
+        Rgb accent{ bc.r, bc.g, bc.b };
         if (ring) {
-            // The arc is the charge: red when low, blue while charging; the faint full circle is the track.
+            // The arc is the charge: red when low, blue while charging, else the brand color (if any); the
+            // faint full circle is the track. The device glyph keeps the brand color, so the brand still shows.
             int d = Px(28);
-            d += d & 1;  // even, so the ring and the icon share an exact centre
+            d += d & 1;
+            Piece glyph{ RenderMask(std::wstring(1, Glyph(it.kind, it.bluetooth)), ringIcons, g_light), branded ? accent : fg, a, 0 };
+            // The icon is placed in whole pixels: where its size and the ring's differ by an odd number, the
+            // ring's mask grows by one so its centre moves half a pixel and the icon sits exactly in the middle.
+            int rw = d + ((d - glyph.m.w) & 1), rh = d + ((d - glyph.m.h) & 1);
             Mask track, arc;
-            RingMasks(d, std::max(2.0, d / 13.0), it.percent >= 0 ? it.percent / 100.0 : 0.0, track, arc);
+            RingMasks(rw, rh, d, std::max(2.0, d / 13.0), it.percent >= 0 ? it.percent / 100.0 : 0.0, track, arc);
             int base = (int)out.size();
             out.push_back({ std::move(track), fg, a * (g_light ? 45 : 60) / 255, i + 1 < g_items.size() ? Px(8) : 0 });
-            Piece arcPiece{ std::move(arc), it.charging ? charge : it.low ? red : fg, a, 0 };
+            Piece arcPiece{ std::move(arc), it.charging ? charge : it.low ? red : branded ? accent : fg, a, 0 };
             arcPiece.anchor = base;
             out.push_back(std::move(arcPiece));
-            Piece glyph{ RenderMask(std::wstring(1, Glyph(it.kind, it.bluetooth)), ringIcons, g_light), fg, a, 0 };
             glyph.anchor = base;
-            glyph.bx = (d - glyph.m.w) / 2;
-            glyph.by = (d - glyph.m.h) / 2;
+            glyph.bx = (rw - glyph.m.w) / 2;
+            glyph.by = (rh - glyph.m.h) / 2;
             out.push_back(std::move(glyph));
             for (size_t k = (size_t)base; k < out.size(); k++) out[k].item = (int)i;  // the hover card finds it
             continue;
@@ -829,11 +986,23 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
         bool mark = it.charging || it.full;  // bolt while charging, green check mark once full
         bool link = !mark && g_connectionIcons && it.wirelessLink;  // wireless mark otherwise (opt-in)
         size_t glyph = out.size();
+        const size_t first = glyph;  // every piece of this device, for the hover card
         slots.push_back({ (int)glyph, (int)glyph + 1, mark || link ? (int)glyph + 2 : -1 });
-        bool branded = it.accent != Accent::None;
-        BrandColor bc = AccentColor(it.accent, g_light);
-        Rgb accent{ bc.r, bc.g, bc.b };
-        Piece icon{ RenderMask(std::wstring(1, Glyph(it.kind, it.bluetooth)), icons, g_light), branded ? accent : fg, a, Px(5) };
+        const bool buds = it.budLeft >= 0 || it.budRight >= 0;
+        // Earbuds in the one-row layout: "[left bud] 80  [right bud] 75", each level next to its own bud.
+        const bool budRow = buds && g_style != widget::Style::CompactPercent && g_style != widget::Style::CompactBar && barH <= barW;
+        const int budH = Px(19);
+        if (budRow && it.budLeft >= 0 && it.budRight >= 0) {
+            Piece lb{ EarbudMask(budH, false), branded ? accent : fg, a, Px(4) };
+            out.push_back(std::move(lb));
+            Rgb lc = !it.charging && it.budLeft <= kLowBuds ? red : fg;
+            out.push_back({ RenderMask(std::to_wstring(it.budLeft) + (g_showPercentSign ? L"%" : L""), text, g_light), lc, a, Px(8) });
+            glyph = out.size();  // the right bud's pieces carry the bolt and caption below
+            slots.back() = { (int)glyph, (int)glyph + 1, mark || link ? (int)glyph + 2 : -1 };
+        }
+        Piece icon{ buds ? EarbudMask(budH, budRow && it.budRight >= 0)
+                         : RenderMask(std::wstring(1, Glyph(it.kind, it.bluetooth)), icons, g_light),
+                    branded ? accent : fg, a, budRow ? Px(4) : Px(5) };
         if (branded && !it.dim) {
             icon.haloR = Px(3);
             icon.halo = Halo(icon.m, icon.haloR);
@@ -842,12 +1011,33 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
         icon.charging = g_animateCharging && it.charging && !it.full;
         out.push_back(std::move(icon));
         std::wstring t = !it.text.empty() ? it.text : it.percent >= 0 ? std::to_wstring(it.percent) + (g_showPercentSign ? L"%" : L"") : L"?";
-        Piece label{ RenderMask(t, text, g_light), tc, a, mark || link ? Px(2) : 0 };
-        if (branded && it.percent >= 0) {
-            label.barPct = it.percent;
-            label.barColor = it.low ? red : accent;
+        if (budRow) {
+            int v = it.budRight >= 0 ? it.budRight : it.budLeft;
+            t = std::to_wstring(v) + (g_showPercentSign ? L"%" : L"");
+            tc = !it.charging && v <= kLowBuds ? red : fg;
+        } else if (buds && it.text.empty() && it.budLeft >= 0 && it.budRight >= 0) {
+            t = std::to_wstring(it.budLeft) + L" · " + std::to_wstring(it.budRight);  // stacked / vertical: "80 · 75"
         }
-        out.push_back(std::move(label));
+        Piece label{ RenderMask(t, text, g_light), tc, a, mark || link ? Px(2) : 0 };
+        if (g_style == widget::Style::CompactBar && it.percent >= 0 && !budRow) {
+            // Bar only: no number, just room for the bar as wide as the icon (its height adds nothing).
+            label.m = Mask{};
+            label.m.w = out[glyph].m.w;
+        }
+        if (it.percent >= 0 && g_style != widget::Style::CompactPercent && !budRow) {  // compact with the number: no bar
+            label.barPct = it.percent;
+            // Blue while charging, red when low; otherwise the brand color, or the percentage's own color.
+            label.barColor = it.charging && !it.full ? charge : it.low ? red : branded ? accent : tc;
+        }
+        if (budRow && it.budCase >= 0) {
+            label.gapAfter = Px(8);
+            out.push_back(std::move(label));
+            out.push_back({ CaseMask(Px(18)), branded ? accent : fg, a, Px(4) });
+            out.push_back({ RenderMask(std::to_wstring(it.budCase) + (g_showPercentSign ? L"%" : L""), text, g_light), fg, a,
+                            mark || link ? Px(2) : 0 });
+        } else {
+            out.push_back(std::move(label));
+        }
         if (mark) out.push_back({ RenderMask(std::wstring(1, it.full ? kCheck : kBolt), bolt, g_light), it.full ? full : charge, a, 0 });
         else if (link) out.push_back({ RenderMask(std::wstring(1, kWifi), bolt, g_light), fg, a * 160 / 255, 0 });
         out.back().gapAfter = i + 1 < g_items.size() ? Px(14) : 0;
@@ -858,7 +1048,7 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
             c.by = out[glyph].m.h - c.m.h + Px(3);
             out.push_back(c);
         }
-        for (size_t k = glyph; k < out.size(); k++) out[k].item = (int)i;
+        for (size_t k = first; k < out.size(); k++) out[k].item = (int)i;
     }
     DeleteObject(icons);
     DeleteObject(bolt);
@@ -867,14 +1057,21 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     if (ringIcons) DeleteObject(ringIcons);
 
     height = barH;
-    const int rowGap = Px(2), barRoom = Px(5);  // barRoom: space for a brand level bar under the text
+    const int rowGap = Px(2);
+    const int barRoom = Px(3) + std::max(2, Px(2));  // space for the level bar under the text
     int iconH = 0, textH = 0;
+    bool hasBar = false;
     for (const Slot& s : slots) {
         iconH = std::max(iconH, out[s.icon].m.h);
         textH = std::max(textH, out[s.label].m.h);
+        hasBar |= out[s.label].barPct >= 0;
     }
     bool vertical = barH > barW;  // per bar: a secondary taskbar can be docked differently from the main one
-    bool stacked = !vertical && g_stacked && !slots.empty() && barH >= iconH + rowGap + textH + barRoom + Px(6);
+    const int stackedBarRoom = hasBar ? barRoom : 0;
+    const int stackedPadding = Px(2);  // Minimum space above and below the stack (small: fits 40 px taskbars).
+    bool compact = g_style == widget::Style::CompactPercent || g_style == widget::Style::CompactBar;
+    bool stacked = !vertical && compact && !slots.empty() &&
+                   barH >= iconH + rowGap + textH + stackedBarRoom + 2 * stackedPadding;
     if (vertical) {
         // One block per device, centred in the bar's width: icon, then the percentage (and bolt) under it.
         // Spaced like the notification area's own icons, so the column reads as part of it.
@@ -911,7 +1108,7 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     }
     if (stacked) {
         // Icon on top (bolt to its right), percentage centred under it; the pair centred in the bar's height.
-        int top = (barH - (iconH + rowGap + textH + barRoom)) / 2;
+        int top = (barH - (iconH + rowGap + textH + stackedBarRoom)) / 2;
         int x = Px(8);
         for (const Slot& s : slots) {
             Piece& ic = out[s.icon];
@@ -1258,31 +1455,11 @@ void PositionMirror(Mirror& m) {
 }
 
 // The summary text is the strip's window name, so screen readers still read the levels.
-// The summary text is the strip's window name (read by screen readers) and the plain tooltip's text, which is
-// shown instead of the card when the card is turned off.
 void SetSummary(HWND w) {
-    const wchar_t* text = g_tipText.empty() ? L"BatteryHub" : g_tipText.c_str();
-    SetWindowTextW(w, text);
-    if (!g_tip) return;
-    TTTOOLINFOW ti{ sizeof(ti) };
-    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-    ti.hwnd = g_notify;
-    ti.uId = (UINT_PTR)w;
-    ti.lpszText = const_cast<wchar_t*>(text);
-    TTTOOLINFOW probe{ sizeof(probe) };
-    probe.hwnd = g_notify;
-    probe.uId = (UINT_PTR)w;
-    bool known = SendMessageW(g_tip, TTM_GETTOOLINFOW, 0, (LPARAM)&probe) != 0;
-    SendMessageW(g_tip, known ? TTM_UPDATETIPTEXTW : TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    SetWindowTextW(w, g_tipText.empty() ? L"BatteryHub" : g_tipText.c_str());
 }
 
 void DestroyMirror(Mirror& m) {
-    if (g_tip) {
-        TTTOOLINFOW ti{ sizeof(ti) };
-        ti.hwnd = g_notify;
-        ti.uId = (UINT_PTR)m.wnd;
-        SendMessageW(g_tip, TTM_DELTOOLW, 0, (LPARAM)&ti);
-    }
     if (m.wnd && IsWindow(m.wnd)) DestroyWindow(m.wnd);
     m.wnd = nullptr;
 }
@@ -1522,7 +1699,7 @@ void ShowCard(HWND strip, int item) {
                                  WS_POPUP, 0, 0, 1, 1, g_notify, nullptr, g_inst, nullptr);
         if (!g_card) return;
     }
-    HWND bar = GetParent(strip);
+    HWND bar = strip == g_wnd ? g_taskbar : GetParent(strip);
     g_dpiBar = bar;  // Px() at the DPI of the monitor the strip is on
 
     Rgb bg = g_light ? Rgb{ 249, 249, 249 } : Rgb{ 44, 44, 44 };
@@ -1547,6 +1724,7 @@ void ShowCard(HWND strip, int item) {
     std::vector<std::pair<long long, int>> chart;
     Mask axisLeft, axisNow, axisEnd;
     Rgb barColor = fg;
+    Rgb chartColor = fg;  // the 24-hour chart: the brand color when there is one, else the bar's
     if (message) {
         size_t start = 0;
         while (start <= g_tipText.size()) {
@@ -1586,6 +1764,9 @@ void ShowCard(HWND strip, int item) {
         barColor = it.low ? red : it.charging ? charge : it.full ? green
                  : it.accent != Accent::None ? Rgb{ AccentColor(it.accent, g_light).r, AccentColor(it.accent, g_light).g, AccentColor(it.accent, g_light).b }
                  : green;
+        chartColor = it.accent != Accent::None
+                   ? Rgb{ AccentColor(it.accent, g_light).r, AccentColor(it.accent, g_light).g, AccentColor(it.accent, g_light).b }
+                   : barColor;
         barY = y;
         y += Px(6) + Px(12);
         // status and extra lines
@@ -1655,16 +1836,16 @@ void ShowCard(HWND strip, int item) {
         auto dot = [&](double fx, double fy, int alpha) {  // anti-aliased point, for 2 px lines
             int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
             double ax = fx - x0, ay = fy - y0;
-            cv.Blend(x0, y0, barColor, (int)(alpha * (1 - ax) * (1 - ay)));
-            cv.Blend(x0 + 1, y0, barColor, (int)(alpha * ax * (1 - ay)));
-            cv.Blend(x0, y0 + 1, barColor, (int)(alpha * (1 - ax) * ay));
-            cv.Blend(x0 + 1, y0 + 1, barColor, (int)(alpha * ax * ay));
+            cv.Blend(x0, y0, chartColor, (int)(alpha * (1 - ax) * (1 - ay)));
+            cv.Blend(x0 + 1, y0, chartColor, (int)(alpha * ax * (1 - ay)));
+            cv.Blend(x0, y0 + 1, chartColor, (int)(alpha * (1 - ax) * ay));
+            cv.Blend(x0 + 1, y0 + 1, chartColor, (int)(alpha * ax * ay));
         };
         auto line = [&](double x1, double y1, double x2, double y2, int alpha, bool dashed, bool area) {
             if (area)
                 for (int xx = (int)std::ceil(x1); xx <= (int)std::floor(x2); xx++) {
                     double k = x2 > x1 ? (xx - x1) / (x2 - x1) : 0;
-                    for (int yy = (int)std::ceil(y1 + (y2 - y1) * k); yy < chartY + ch; yy++) cv.Blend(xx, yy, barColor, g_light ? 30 : 40);
+                    for (int yy = (int)std::ceil(y1 + (y2 - y1) * k); yy < chartY + ch; yy++) cv.Blend(xx, yy, chartColor, g_light ? 30 : 40);
                 }
             double len = std::max(1.0, std::hypot(x2 - x1, y2 - y1));
             for (double s = 0; s <= len; s += 0.25) {
@@ -1677,7 +1858,7 @@ void ShowCard(HWND strip, int item) {
         auto disc = [&](double fx, double fy, int r, int alpha) {
             for (int yy = -r; yy <= r; yy++)
                 for (int xx = -r; xx <= r; xx++)
-                    if (xx * xx + yy * yy <= r * r + 1) cv.Blend((int)std::lround(fx) + xx, (int)std::lround(fy) + yy, barColor, alpha);
+                    if (xx * xx + yy * yy <= r * r + 1) cv.Blend((int)std::lround(fx) + xx, (int)std::lround(fy) + yy, chartColor, alpha);
         };
         // the past: recorded readings joined when less than 12 hours apart (a mouse asleep overnight is not a gap), up to now
         std::vector<std::pair<double, double>> pts;
@@ -1838,7 +2019,6 @@ LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 };
             TrackMouseEvent(&t);
             SetHover(h, true);
-            if (!g_cardOn) return 0;  // card turned off: the plain tooltip shows the summary instead
             POINT p{ (short)LOWORD(lp), (short)HIWORD(lp) };
             int k = ItemAt(h, p);
             if (k != g_hoverItem || h != g_cardStrip) {
@@ -1878,7 +2058,10 @@ LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_pressed = false;
             if (dragged) Drop(h);  // a drag is not a click
             if (msg == WM_LBUTTONUP && GetCapture() == h) ReleaseCapture();
-            if (!dragged) PostMessageW(g_notify, g_clickMsg, 0, 0);
+            if (!dragged) {
+                int k = msg == WM_LBUTTONUP ? ItemAt(h, { (short)LOWORD(lp), (short)HIWORD(lp) }) : -1;
+                PostMessageW(g_notify, g_clickMsg, k >= 0 ? k + 1 : 0, 0);
+            }
             return 0;
         }
         case WM_MOUSEACTIVATE:
@@ -1908,6 +2091,60 @@ LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+// Explorer's primary taskbar. Programs that host the notification area themselves (RustyFiles' dock
+// with its tray host) create another top-level window of class Shell_TrayWnd in front of Explorer's,
+// so the first one FindWindow returns may not be the taskbar. Explorer's is the one with the
+// notification area (TrayNotifyWnd) inside.
+HWND ExplorerTaskbar() {
+    for (HWND t = FindWindowExW(nullptr, nullptr, L"Shell_TrayWnd", nullptr); t;
+         t = FindWindowExW(nullptr, t, L"Shell_TrayWnd", nullptr))
+        if (FindWindowExW(t, nullptr, L"TrayNotifyWnd", nullptr)) return t;
+    return nullptr;
+}
+
+// Docks such as MyDockFinder can hide Shell_TrayWnd via cloak, zero alpha or moving it off-screen
+// while leaving WS_VISIBLE set; native auto-hide still overlaps the monitor by a 2 px edge.
+bool IsTaskbarShown(HWND tb) {
+    if (!tb || !IsWindowVisible(tb)) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(tb, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0)
+        return false;
+    if (GetWindowLongW(tb, GWL_EXSTYLE) & WS_EX_LAYERED) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(tb, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha <= 1)
+            return false;
+    }
+    RECT r{};
+    if (!GetWindowRect(tb, &r) || r.right - r.left < 8 || r.bottom - r.top < 8) return false;
+    MONITORINFO mi{ sizeof(mi) };
+    RECT inter{};
+    if (GetMonitorInfoW(MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST), &mi) &&
+        !IntersectRect(&inter, &r, &mi.rcMonitor))
+        return false;
+    return true;
+}
+
+bool IsValidFinderBar(HWND w) {
+    if (!w || !IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) return false;
+    RECT r{};
+    if (!GetWindowRect(w, &r)) return false;
+    int bw = r.right - r.left, bh = r.bottom - r.top;
+    return bw >= 8 && bw <= 16384 && bh >= 4 && bh <= 256;
+}
+
+HWND FindMyFinderBar() {
+    HWND primary = nullptr, fallback = nullptr;
+    HMONITOR mainMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    for (HWND w = FindWindowExW(nullptr, nullptr, L"MyFinderApp", nullptr); w;
+         w = FindWindowExW(nullptr, w, L"MyFinderApp", nullptr)) {
+        if (!IsValidFinderBar(w)) continue;
+        if (!fallback) fallback = w;
+        if (!primary && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == mainMon) primary = w;
+    }
+    return primary ? primary : fallback;
+}
+
 }  // namespace
 
 namespace widget {
@@ -1918,12 +2155,16 @@ void SetMyFinder(bool on) {
     g_myFinder = on;
 }
 
+bool HasMyFinder() { return FindMyFinderBar() != nullptr; }
+
 wchar_t DeviceGlyph(DeviceKind kind, bool bluetooth) { return Glyph(kind, bluetooth); }
 
 bool Create(HINSTANCE inst, HWND notifyWnd, UINT clickMsg, bool lightTheme) {
     Destroy();
-    g_taskbar = FindWindowW(g_myFinder ? L"MyFinderApp" : L"Shell_TrayWnd", nullptr);
-    if (!g_taskbar || (!g_myFinder && !FindWindowExW(g_taskbar, nullptr, L"TrayNotifyWnd", nullptr))) {
+    g_taskbar = g_myFinder ? FindMyFinderBar() : ExplorerTaskbar();
+    // A taskbar that another program has hidden (e.g. a dock that replaces it) would carry the strip
+    // out of sight: report failure so the caller shows tray icons instead, and tries again later.
+    if (!g_taskbar || (!g_myFinder && !IsTaskbarShown(g_taskbar))) {
         g_taskbar = nullptr;
         return false;
     }
@@ -1965,15 +2206,6 @@ bool Create(HINSTANCE inst, HWND notifyWnd, UINT clickMsg, bool lightTheme) {
                                                  0, 0, WINEVENT_OUTOFCONTEXT);
     }
 
-    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_WIN95_CLASSES };
-    InitCommonControlsEx(&icc);
-    g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0,
-                            notifyWnd, nullptr, inst, nullptr);
-    if (g_tip) {
-        ApplyTipTheme();
-        SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, 600);
-        SendMessageW(g_tip, TTM_ACTIVATE, !g_cardOn, 0);  // the card replaces it while the card is on
-    }
     SetSummary(g_wnd);
     if (!g_myFinder) WatchWidgetsButton(g_taskbar);
     g_lastDpi = Dpi();
@@ -2012,7 +2244,6 @@ void Destroy() {
     g_primaryHidden = false;  // the next Create() decides again
     if (g_wbWake) WatchWidgetsButton(nullptr);
     if (g_card) { DestroyWindow(g_card); g_card = nullptr; }
-    if (g_tip) { DestroyWindow(g_tip); g_tip = nullptr; }
     g_cardItem = g_hoverItem = -1;
     g_cardStrip = nullptr;
     g_composition.Reset();
@@ -2025,7 +2256,28 @@ void Destroy() {
     g_paintedBarClient = {};
 }
 
-bool Alive() { return g_wnd && IsWindow(g_wnd) && g_taskbar && IsWindow(g_taskbar) && (!g_myFinder || g_compositionReady); }
+bool Alive() {
+    if (!(g_wnd && IsWindow(g_wnd) && g_taskbar && IsWindow(g_taskbar) && (!g_myFinder || g_compositionReady))) return false;
+    if (g_myFinder) {
+        if (!IsValidFinderBar(g_taskbar)) {
+            HWND better = FindMyFinderBar();
+            if (better && better != g_taskbar) return false;
+        }
+        return true;
+    }
+    // The strip is a child of Explorer's taskbar, so it is invisible whenever the taskbar is hidden
+    // (RustyFiles' dock mode and similar taskbar replacements hide it with SWP_HIDEWINDOW). Once it has
+    // stayed hidden for a moment, report the strip as gone so Reconcile() falls back to tray icons,
+    // which such docks show. Auto-hide keeps the window visible (it only slides away), so it is unaffected.
+    static ULONGLONG hiddenSince = 0;
+    if (IsTaskbarShown(g_taskbar)) {
+        hiddenSince = 0;
+        return true;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (!hiddenSince) hiddenSince = now;
+    return now - hiddenSince < 2000;
+}
 
 // The 100 ms repaint runs only while the animation is on and something is charging.
 void UpdateChargeTimer() {
@@ -2059,12 +2311,9 @@ void SetItems(const std::vector<WidgetItem>& items, const std::wstring& tooltip)
     }
 }
 
-void SetCardOptions(bool card, bool chart) {
-    g_cardOn = card;
+void SetCardChart(bool chart) {
     g_chartOn = chart;
-    if (g_tip) SendMessageW(g_tip, TTM_ACTIVATE, !card, 0);
-    if (!card) HideCard();
-    else if (g_cardItem != -1 && g_cardStrip && IsWindow(g_cardStrip)) ShowCard(g_cardStrip, g_cardItem);
+    if (g_cardItem != -1 && g_cardStrip && IsWindow(g_cardStrip)) ShowCard(g_cardStrip, g_cardItem);
 }
 
 void SetLightTheme(bool light) {
@@ -2073,7 +2322,6 @@ void SetLightTheme(bool light) {
         if (foreground != myfinder::Foreground::Unknown) light = foreground == myfinder::Foreground::Dark;
     }
     g_light = light;
-    ApplyTipTheme();
     PaintAll();
     if (g_cardItem != -1 && g_cardStrip && IsWindow(g_cardStrip)) ShowCard(g_cardStrip, g_cardItem);
 }
@@ -2108,20 +2356,14 @@ void SetConnectionIcons(bool on) {
     if (g_wnd) Reposition();
 }
 
-void SetRingStyle(bool on) {
-    g_ringStyle = on;
+void SetStyle(Style style) {
+    g_style = style;
     PaintAll();
     if (g_wnd) Reposition();
 }
 
 void SetShowPercentSign(bool on) {
     g_showPercentSign = on;
-    PaintAll();
-    if (g_wnd) Reposition();
-}
-
-void SetStacked(bool on) {
-    g_stacked = on;
     PaintAll();
     if (g_wnd) Reposition();
 }
@@ -2243,7 +2485,6 @@ bool Reposition() {
         auto foreground = FinderForeground(g_taskbar);
         if (foreground != myfinder::Foreground::Unknown && g_light != (foreground == myfinder::Foreground::Dark)) {
             g_light = foreground == myfinder::Foreground::Dark;
-            ApplyTipTheme();
             Paint();
         }
         RECT bar{};
