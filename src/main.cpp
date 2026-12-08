@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "device_aliases.h"
+#include "drivers/drivers.h"
 #include "drivers/hidpp_events.h"
 #include "hid_listener.h"
 #include "alert_rules.h"
@@ -1079,7 +1080,6 @@ void SmoothCharging(DeviceStatus& s) {
 }
 
 void OnResults(std::vector<DeviceStatus>& results) {
-    if (dashboard::IsOpen()) dashboard::UpdateDevices(results, battery_history::GetStore());
     g_unsupported.clear();
     results.erase(std::remove_if(results.begin(), results.end(), [](const DeviceStatus& s) {
                       if (s.unsupported) g_unsupported.push_back(s.name);
@@ -1169,6 +1169,11 @@ void OnResults(std::vector<DeviceStatus>& results) {
     Reconcile();  // react to the new device list now, not at the next timer tick
     UpdatePlaceholder();
     UpdateWidget();
+    if (dashboard::IsOpen()) {
+        std::vector<DeviceStatus> live;
+        for (auto& [k, e] : g_entries) live.push_back(e.st);
+        dashboard::UpdateDevices(live, battery_history::GetStore());
+    }
     memory_trim::Soon();  // the poll (HID, Bluetooth, drivers) is done: give its pages back until the next one
 }
 
@@ -2230,24 +2235,33 @@ void RequestMonitor(refresh_policy::Mode mode, std::set<std::wstring> keys) {
 // than dimming the readout for a whole interval, so a poll with a device missing or without a level is
 // repeated once and both results are merged, the fresher reading winning (PR #303).
 std::vector<DeviceStatus> PollWithRetry() {
+    auto hasReading = [](const DeviceStatus& s) {
+        return s.connected && !s.asleep && (s.percent >= 0 || !s.levelText.empty());
+    };
+    Backoff::ResetPollFailures();
     std::vector<DeviceStatus> first = PollAllDevices();
-    bool incomplete = first.empty();
+    const int backedOff = Backoff::PollFailures();
+    bool incomplete = first.empty() && backedOff == 0;
     for (const auto& s : first)
         if (s.connected && !s.asleep && s.percent < 0 && s.levelText.empty()) incomplete = true;
     long known = g_lastCount.load();
-    if (known > 0 && (long)first.size() < known) incomplete = true;
+    if (known > 0 && (long)first.size() + backedOff < known) incomplete = true;
     if (!incomplete || (first.empty() && known == 0)) {
         g_lastCount = (long)first.size();
         return first;
     }
     if (WaitForSingleObject(g_stopEvt, 250) == WAIT_OBJECT_0) return first;
     std::vector<DeviceStatus> second = PollAllDevices();
-    std::set<std::wstring> keys;
-    for (const auto& s : second) keys.insert(s.key);
+    std::map<std::wstring, size_t> indexByKey;
+    for (size_t i = 0; i < second.size(); ++i) indexByKey[second[i].key] = i;
     for (const auto& s : first) {
-        if (keys.count(s.key)) continue;
+        auto it = indexByKey.find(s.key);
+        if (it != indexByKey.end()) {
+            if (hasReading(s) && !hasReading(second[it->second])) second[it->second] = s;
+            continue;
+        }
+        indexByKey[s.key] = second.size();
         second.push_back(s);
-        keys.insert(s.key);
     }
     g_lastCount = (long)second.size();
     return second;
@@ -2258,7 +2272,8 @@ std::vector<DeviceStatus> PollWithRetry() {
 void TracePoll(const std::vector<DeviceStatus>& v) {
     if (!g_trace) return;
     wchar_t path[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, path)) return;
+    DWORD len = GetTempPathW(MAX_PATH, path);
+    if (!len || len + 25 >= MAX_PATH) return;
     wcscat_s(path, L"wirelessbattery-trace.log");
     FILE* f = nullptr;
     if (_wfopen_s(&f, path, L"a, ccs=UTF-8") != 0 || !f) return;

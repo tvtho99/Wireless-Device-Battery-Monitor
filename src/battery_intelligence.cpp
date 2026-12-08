@@ -88,6 +88,25 @@ bool HexDecode(const std::string& encoded, std::wstring& out) {
     return true;
 }
 
+bool WriteFileAtomic(const std::wstring& path, const std::string& content) {
+    std::wstring tmp = path + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = content.empty() || (WriteFile(f, content.data(), static_cast<DWORD>(content.size()), &written, nullptr) &&
+                                  written == static_cast<DWORD>(content.size()));
+    CloseHandle(f);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
 void SaveChargingHistoryDisk() {
     if (g_demo) return;
     std::wstring path = ChargingHistoryPath();
@@ -103,12 +122,7 @@ void SaveChargingHistoryDisk() {
                    std::to_string(s.durationMinutes) + "\t" +
                    (s.completed ? "1\n" : "0\n");
     }
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(f, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
-        CloseHandle(f);
-    }
+    WriteFileAtomic(path, content);
 }
 
 void LoadChargingHistoryDisk() {
@@ -125,8 +139,10 @@ void LoadChargingHistoryDisk() {
     }
     std::string data(static_cast<size_t>(sz.QuadPart), '\0');
     DWORD got = 0;
-    ReadFile(f, &data[0], static_cast<DWORD>(data.size()), &got, nullptr);
+    BOOL ok = ReadFile(f, &data[0], static_cast<DWORD>(data.size()), &got, nullptr);
     CloseHandle(f);
+    if (!ok) return;
+    data.resize(got);
 
     std::stringstream ss(data);
     std::string line;
@@ -153,6 +169,9 @@ void LoadChargingHistoryDisk() {
                 s.endPercent = std::stoi(sEPct);
                 s.durationMinutes = std::stoi(sDur);
                 s.completed = (sComp == "1");
+                if (s.startTime <= 0 || s.endTime < s.startTime) continue;
+                if (s.startPercent < 0 || s.startPercent > 100 || s.endPercent < 0 || s.endPercent > 100) continue;
+                if (s.durationMinutes < 0) continue;
                 g_chargingSessions.push_back(s);
             } catch (...) {}
         }
@@ -177,12 +196,7 @@ void SaveHealthDisk() {
                        std::to_string(h.fullMwh) + "\n";
         }
     }
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(f, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
-        CloseHandle(f);
-    }
+    WriteFileAtomic(path, content);
 }
 
 void LoadHealthDisk() {
@@ -199,8 +213,10 @@ void LoadHealthDisk() {
     }
     std::string data(static_cast<size_t>(sz.QuadPart), '\0');
     DWORD got = 0;
-    ReadFile(f, &data[0], static_cast<DWORD>(data.size()), &got, nullptr);
+    BOOL ok = ReadFile(f, &data[0], static_cast<DWORD>(data.size()), &got, nullptr);
     CloseHandle(f);
+    if (!ok) return;
+    data.resize(got);
 
     std::stringstream ss(data);
     std::string line;
@@ -222,6 +238,7 @@ void LoadHealthDisk() {
                 h.healthPercent = std::stoi(sHealth);
                 h.designMwh = static_cast<uint32_t>(std::stoul(sDesign));
                 h.fullMwh = static_cast<uint32_t>(std::stoul(sFull));
+                if (h.timestamp <= 0 || h.healthPercent < 0 || h.healthPercent > 100 || h.designMwh == 0) continue;
                 g_healthHistory[key].push_back(h);
             } catch (...) {}
         }

@@ -21,10 +21,19 @@ public:
         auto it = until_.find(key);
         return it != until_.end() && GetTickCount64() < it->second;
     }
-    void Failed(const std::wstring& key) { until_[key] = GetTickCount64() + retryMs_; }
+    void Failed(const std::wstring& key) {
+        until_[key] = GetTickCount64() + retryMs_;
+        ++PollFailureCounter();
+    }
     void Succeeded(const std::wstring& key) { until_.erase(key); }
+    static void ResetPollFailures() { PollFailureCounter() = 0; }
+    static int PollFailures() { return PollFailureCounter(); }
 
 private:
+    static int& PollFailureCounter() {
+        static thread_local int count = 0;
+        return count;
+    }
     ULONGLONG retryMs_;
     std::map<std::wstring, ULONGLONG> until_;
 };

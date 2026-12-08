@@ -296,8 +296,17 @@ void PaintOverview(HWND w, HDC dc, const RECT& area, int64_t now) {
     }
 }
 
+std::wstring FormatLocalTime(int64_t ts, const wchar_t* fmt) {
+    if (ts <= 0) return L"—";
+    std::time_t t = static_cast<std::time_t>(ts);
+    std::tm tmVal{};
+    if (localtime_s(&tmVal, &t) != 0) return L"—";
+    wchar_t buf[64]{};
+    return wcsftime(buf, 64, fmt, &tmVal) ? std::wstring(buf) : std::wstring(L"—");
+}
+
 void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
-    if (g_devices.empty() || g_selectedDeviceIndex >= static_cast<int>(g_devices.size())) {
+    if (g_devices.empty() || g_selectedDeviceIndex < 0 || g_selectedDeviceIndex >= static_cast<int>(g_devices.size())) {
         RECT r = area;
         SelectObject(dc, g_fontRegular);
         Text(dc, T(L"No device selected."), r, P().muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
@@ -306,6 +315,7 @@ void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
 
     const auto& d = g_devices[g_selectedDeviceIndex];
     auto samples = g_store.For(d.key, now - 86400 * 30, now);
+    auto samples7d = g_store.For(d.key, now - 86400 * 7, now);
     auto drain = battery_intelligence::CalculateDrainRate(d.key, d.name, samples, d.percent, d.charging, now);
     auto fullRun = battery_intelligence::EstimateFullChargeRuntime(d.key, samples, now);
     auto health = battery_intelligence::GetBatteryHealth(d.key, d);
@@ -427,7 +437,7 @@ void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
 
     RECT plotArea{ chartCard.left + Ui(w, 14), rightY + Ui(w, 40), chartCard.right - Ui(w, 14), chartCard.bottom - Ui(w, 30) };
     RoundedRect(dc, plotArea, P().card, P().grid, 6);
-    DrawSparkline(dc, plotArea, samples, P().blue);
+    DrawSparkline(dc, plotArea, samples7d, P().blue);
 
     SelectObject(dc, g_fontSmall);
     Text(dc, T(L"7 days ago"), RECT{ plotArea.left, chartCard.bottom - Ui(w, 24), plotArea.left + Ui(w, 100), chartCard.bottom - Ui(w, 4) }, P().muted);
@@ -456,11 +466,7 @@ void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
         size_t showCount = std::min<size_t>(chargeList.size(), 4);
         for (size_t s = 0; s < showCount; ++s) {
             const auto& sess = chargeList[s];
-            std::time_t t = static_cast<std::time_t>(sess.startTime);
-            std::tm tmVal{};
-            localtime_s(&tmVal, &t);
-            wchar_t dateBuf[32]{};
-            wcsftime(dateBuf, 32, L"%b %d", &tmVal);
+            std::wstring dateBuf = FormatLocalTime(sess.startTime, L"%b %d");
 
             std::wstring range = std::to_wstring(sess.startPercent) + L"% → " + std::to_wstring(sess.endPercent) + L"%";
             std::wstring dur = std::to_wstring(sess.durationMinutes) + L"m";
@@ -565,11 +571,7 @@ void PaintChargingHistory(HWND w, HDC dc, const RECT& area) {
         RECT rowRect{ area.left + pad, y, area.right - pad, y + Ui(w, 36) };
         RoundedRect(dc, rowRect, P().panel, P().grid, 6);
 
-        std::time_t t = static_cast<std::time_t>(s.startTime);
-        std::tm tmVal{};
-        localtime_s(&tmVal, &t);
-        wchar_t dateBuf[64]{};
-        wcsftime(dateBuf, 64, L"%Y-%m-%d %H:%M", &tmVal);
+        std::wstring dateBuf = FormatLocalTime(s.startTime, L"%Y-%m-%d %H:%M");
 
         std::wstring levelStr = std::to_wstring(s.startPercent) + L"% → " + std::to_wstring(s.endPercent) + L"% (+" +
                                 std::to_wstring(s.endPercent - s.startPercent) + L"%)";
@@ -676,7 +678,7 @@ void OnClick(HWND w, int x, int y) {
         const int cardH = Ui(w, 175);
         RECT client{};
         GetClientRect(w, &client);
-        const int cols = std::max<int>(1, static_cast<int>(client.right - 2 * pad) / (cardW + pad));
+        const int cols = std::max<int>(1, static_cast<int>(client.right - pad) / (cardW + pad));
 
         for (size_t i = 0; i < g_devices.size(); ++i) {
             int col = static_cast<int>(i % cols);

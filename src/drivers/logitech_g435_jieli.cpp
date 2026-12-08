@@ -67,6 +67,10 @@ g435::State Load() {
     if (RegGetValueW(HKEY_CURRENT_USER, kRegKey, L"RateMilli", RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS &&
         v >= (DWORD)g435::kMinRateMilli && v <= (DWORD)g435::kMaxRateMilli)
         st.rateMilli = (int)v;
+    ULONGLONG tick = 0;
+    DWORD qsz = sizeof(tick);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRegKey, L"LastTick", RRF_RT_REG_QWORD, nullptr, &tick, &qsz) == ERROR_SUCCESS)
+        st.lastTick = tick;
     return st;
 }
 
@@ -74,9 +78,11 @@ void Save(const g435::State& st) {
     DWORD real = st.lastReal < 0 ? 0xFFFFFFFF : (DWORD)st.lastReal;
     DWORD usage = (DWORD)std::min<std::uint64_t>(st.usageSec, 0xFFFFFFFF);
     DWORD rate = (DWORD)st.rateMilli;
+    ULONGLONG tick = st.lastTick;
     RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"LastReal", REG_DWORD, &real, sizeof(real));
     RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"UsageSec", REG_DWORD, &usage, sizeof(usage));
     RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"RateMilli", REG_DWORD, &rate, sizeof(rate));
+    RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"LastTick", REG_QWORD, &tick, sizeof(tick));
 }
 
 struct Bluetooth {
@@ -206,14 +212,21 @@ void PollLogitechG435Jieli(PollContext& ctx) {
     if (!present) return;
     ctx.Claim(kVid, kPid);
 
-    g435::State st = Load();
-    bool dirty = false;
+    static g435::State st;
+    static bool loaded = false;
+    if (!loaded) {
+        st = Load();
+        loaded = true;
+    }
+    const int prevReal = st.lastReal;
+    const std::uint64_t prevUsage = st.usageSec;
+    const int prevRate = st.rateMilli;
     Bluetooth bt = QueryBluetooth();
-    if (bt.percent >= 0) dirty |= g435::RecordReading(st, bt.percent);
+    if (bt.percent >= 0) g435::RecordReading(st, bt.percent);
     const std::uint64_t now = (std::uint64_t)std::time(nullptr);
     bool inUse = !bt.connected && UsbAudioInUse();
-    dirty |= g435::Accumulate(st, inUse, now);
-    if (dirty) Save(st);
+    g435::Accumulate(st, inUse, now);
+    if (st.lastReal != prevReal || st.usageSec != prevUsage || st.rateMilli != prevRate) Save(st);
     if (bt.connected || !inUse) return;  // on Bluetooth (reported there), or off / idle behind the receiver
 
     DeviceStatus s;

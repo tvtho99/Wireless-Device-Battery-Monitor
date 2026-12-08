@@ -22,6 +22,7 @@ struct HidEventListener::Reader {
     HANDLE h = INVALID_HANDLE_VALUE;
     OVERLAPPED ov{};
     std::vector<BYTE> buf;
+    bool armed = false;
 
     bool Open(const HidColl& c, const IHidEventDecoder* d) {
         coll = c;
@@ -35,13 +36,17 @@ struct HidEventListener::Reader {
     // Queues the next read. A read that completes at once still signals the event.
     bool Arm() {
         ResetEvent(ov.hEvent);
-        return ReadFile(h, buf.data(), (DWORD)buf.size(), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING;
+        armed = ReadFile(h, buf.data(), (DWORD)buf.size(), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING;
+        return armed;
     }
     ~Reader() {
         if (h != INVALID_HANDLE_VALUE) {
-            DWORD n;
-            CancelIoEx(h, &ov);
-            GetOverlappedResult(h, &ov, &n, TRUE);  // the buffer must outlive the cancelled read
+            if (armed) {
+                DWORD n = 0;
+                if (CancelIoEx(h, &ov) || GetLastError() != ERROR_NOT_FOUND)
+                    GetOverlappedResult(h, &ov, &n, TRUE);  // the buffer must outlive the cancelled read
+                armed = false;
+            }
             CloseHandle(h);
         }
         if (ov.hEvent) CloseHandle(ov.hEvent);
@@ -59,13 +64,22 @@ bool HidEventListener::Start(IRefreshSink& sink) {
     stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     rescan_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     thread_ = stop_ && rescan_ ? CreateThread(nullptr, 0, ThreadMain, this, 0, nullptr) : nullptr;
-    return thread_ != nullptr;
+    if (!thread_) {
+        if (stop_) CloseHandle(stop_);
+        if (rescan_) CloseHandle(rescan_);
+        stop_ = rescan_ = nullptr;
+        return false;
+    }
+    return true;
 }
 
 void HidEventListener::Stop() {
     if (thread_) {
         SetEvent(stop_);
-        WaitForSingleObject(thread_, 5000);
+        if (WaitForSingleObject(thread_, 5000) == WAIT_TIMEOUT) {
+            CancelSynchronousIo(thread_);
+            WaitForSingleObject(thread_, INFINITE);
+        }
         CloseHandle(thread_);
         thread_ = nullptr;
     }
@@ -99,6 +113,7 @@ void HidEventListener::Run() {
         Reader& r = *readers_[i];
         DWORD n = 0;
         bool read = GetOverlappedResult(r.h, &r.ov, &n, FALSE) != FALSE;
+        r.armed = false;
         if (read && n) OnReport(r, n);
         // A failed read means the device went away; drop it rather than spin on the error.
         // DevicesChanged reopens whatever is still there.
