@@ -1,7 +1,10 @@
 // Optional bridge to HeadsetControl (github.com/Sapd/HeadsetControl), which supports many more
 // headsets than the built-in drivers. If headsetcontrol.exe sits next to BatteryHub.exe or is
 // on PATH, it is run with `-o json` and any headset not already handled here is added.
+// The battery poll only reads (-b). Settings (headsetcontrol.h) are only sent on the user's menu click.
 #include "drivers.h"
+#include "headsetcontrol.h"
+#include "../headset_settings.h"
 
 #include <cstdlib>
 #include <map>
@@ -18,6 +21,7 @@ struct Json {
     std::string str;
     std::vector<Json> arr;
     std::map<std::string, Json> obj;
+    std::vector<std::string> keys;  // object keys in document order
     const Json* get(const char* k) const {
         auto it = obj.find(k);
         return it == obj.end() ? nullptr : &it->second;
@@ -43,6 +47,7 @@ struct Parser {
                 if (p >= e || *p != '"' || !parseString(key.str)) return false;
                 ws();
                 if (p >= e || *p++ != ':') return false;
+                if (!v.obj.count(key.str)) v.keys.push_back(key.str);
                 if (!parse(v.obj[key.str], depth + 1)) return false;
                 ws();
                 if (p < e && *p == ',') { p++; continue; }
@@ -119,9 +124,11 @@ std::wstring FindExe() {
     return L"";
 }
 
-// Runs the command line and captures its stdout; returns false on failure or after `timeoutMs`.
-bool Run(std::wstring cmd, int timeoutMs, std::string& out) {
+// Runs the command line (no window) and captures its stdout; returns false on failure or after `timeoutMs`.
+// `exitCode` gets the process's exit code, or -1 when it could not start or timed out.
+bool Run(std::wstring cmd, int timeoutMs, std::string& out, int* exitCode = nullptr) {
     out.clear();
+    if (exitCode) *exitCode = -1;
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     HANDLE rd, wr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
@@ -145,11 +152,18 @@ bool Run(std::wstring cmd, int timeoutMs, std::string& out) {
                 DWORD n = 0;
                 if (!ReadFile(rd, buf, sizeof(buf), &n, nullptr) || !n) break;
                 out.append(buf, n);
-                if (out.size() > (1 << 20)) { TerminateProcess(pi.hProcess, 1); ok = FALSE; break; }
+                if (out.size() > (1 << 20)) { TerminateProcess(pi.hProcess, 1); out.clear(); ok = FALSE; break; }
                 continue;
             }
             Sleep(20);
         }
+#ifdef _WIN32  // only settings (Windows) need the exit code; the battery poll reads the output
+        DWORD code = 0;
+        if (ok && WaitForSingleObject(pi.hProcess, 2000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && exitCode)
+            *exitCode = (int)code;
+#else
+        (void)ok;
+#endif
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
@@ -158,7 +172,7 @@ bool Run(std::wstring cmd, int timeoutMs, std::string& out) {
 }
 
 // One headset as last reported by HeadsetControl.
-struct HscDevice { USHORT vid, pid; DeviceStatus status; };
+struct HscDevice { USHORT vid, pid; DeviceStatus status; unsigned caps = 0; std::vector<std::wstring> eqPresets; };
 
 bool Parse(const std::string& text, std::vector<HscDevice>& out) {
     size_t start = text.find('{');
@@ -188,6 +202,13 @@ bool Parse(const std::string& text, std::vector<HscDevice>& out) {
         s.charging = st == "BATTERY_CHARGING";
         s.connected = st == "BATTERY_AVAILABLE" || st == "BATTERY_CHARGING";
         if (s.connected && level && level->type == Json::Num && level->num >= 0) s.percent = Clamp100((int)level->num);
+        if (const Json* caps = d.get("capabilities"); caps && caps->type == Json::Arr)
+            for (const Json& c : caps->arr) h.caps |= headset_settings::CapFromName(c.str);
+        if (const Json* presets = d.get("equalizer_presets"); presets && presets->type == Json::Obj)
+            for (const std::string& n : presets->keys) h.eqPresets.push_back(Widen(n));
+        if (const Json* count = d.get("equalizer_presets_count"); count && count->type == Json::Num)
+            while ((int)h.eqPresets.size() < (int)count->num && h.eqPresets.size() < (size_t)headset_settings::kMaxEqPresets)
+                h.eqPresets.push_back(L"");  // nameless preset: the menu shows its number
         out.push_back(h);
     }
     return true;
@@ -199,30 +220,67 @@ bool Parse(const std::string& text, std::vector<HscDevice>& out) {
 // (-b), with a short HID timeout so a sleeping headset cannot stall it. The lock protects both the
 // cached devices and the last refresh time, including failed attempts, so retries wait 50 seconds.
 SRWLOCK g_lock = SRWLOCK_INIT;
+SRWLOCK g_runLock = SRWLOCK_INIT;  // one headsetcontrol.exe at a time: a setting never races the battery poll
 std::vector<HscDevice> g_devices;
 ULONGLONG g_updated = 0;
 LONG g_running = 0;
 constexpr DWORD kFirstPollWaitMs = 5000;
 
+bool TestDevice() {
+    wchar_t test[8];
+    return GetEnvironmentVariableW(L"WB_HSC_TEST_DEVICE", test, 8) != 0;
+}
+
 std::wstring Command() {
     static std::wstring exe = FindExe();
     if (exe.empty()) return L"";
     std::wstring cmd = L"\"" + exe + L"\" -b -o json --timeout 1500";
-    wchar_t test[8];
-    if (GetEnvironmentVariableW(L"WB_HSC_TEST_DEVICE", test, 8)) cmd += L" --test-device";  // for development
+    if (TestDevice()) cmd += L" --test-device";  // for development
     return cmd;
 }
 
 void Refresh() {
     std::wstring cmd = Command();
-    std::string out;
     std::vector<HscDevice> found;
-    bool ok = !cmd.empty() && Run(cmd, 30000, out) && Parse(out, found);
+    bool ok = false;
+    if (!cmd.empty()) {
+        std::string out;
+        AcquireSRWLockExclusive(&g_runLock);
+        ok = Run(cmd, 30000, out);
+        ReleaseSRWLockExclusive(&g_runLock);
+        ok = ok && Parse(out, found);
+    }
     AcquireSRWLockExclusive(&g_lock);
     if (ok) g_devices = found;
     g_updated = GetTickCount64();
     ReleaseSRWLockExclusive(&g_lock);
 }
+
+#ifdef _WIN32
+struct ApplyJob { HWND hwnd; UINT msg; hsc::ApplyResult* result; };
+
+DWORD WINAPI ApplyThread(LPVOID p) {
+    std::unique_ptr<ApplyJob> job((ApplyJob*)p);
+    hsc::ApplyResult* r = job->result;
+    std::string out;
+    AcquireSRWLockExclusive(&g_runLock);
+    int code = -1;
+    Run(r->command, 15000, out, &code);
+    ReleaseSRWLockExclusive(&g_runLock);
+    r->ok = code == 0;
+    // Keep HeadsetControl's last non-empty line ("Successfully set lights!" or its error).
+    size_t end = out.find_last_not_of(" \r\n\t");
+    if (end != std::string::npos) {
+        size_t start = out.find_last_of('\n', end);
+        start = start == std::string::npos ? 0 : start + 1;
+        r->output = Widen(out.substr(start, end - start + 1));
+    } else if (code == -1) {
+        r->output = L"no answer within 15 s";
+    }
+    if (!PostMessageW(job->hwnd, job->msg, 0, (LPARAM)r)) delete r;
+    return 0;
+}
+#endif
 
 DWORD WINAPI RefreshThread(LPVOID) {
     Refresh();
@@ -241,7 +299,16 @@ void PollHeadsetControl(PollContext& ctx) {
     if ((updated == 0 || now - updated > 50000) && InterlockedCompareExchange(&g_running, 1, 0) == 0) {
         HANDLE t = CreateThread(nullptr, 0, RefreshThread, nullptr, 0, nullptr);
         if (t) {
+#ifdef _WIN32
             if (updated == 0) WaitForSingleObject(t, kFirstPollWaitMs);
+#else
+            if (updated == 0) {
+                ULONGLONG waitEnd = GetTickCount64() + kFirstPollWaitMs;
+                while (InterlockedCompareExchange(&g_running, 1, 1) != 0 &&
+                       (LONGLONG)waitEnd - (LONGLONG)GetTickCount64() > 0)
+                    Sleep(20);
+            }
+#endif
             CloseHandle(t);
         }
         else InterlockedExchange(&g_running, 0);
@@ -252,3 +319,31 @@ void PollHeadsetControl(PollContext& ctx) {
     for (const HscDevice& h : devices)
         if (!ctx.IsClaimed(h.vid, h.pid)) ctx.Add(h.status, h.vid, h.pid);
 }
+
+namespace hsc {
+
+std::vector<Info> Devices() {
+    std::vector<Info> out;
+    AcquireSRWLockShared(&g_lock);
+    for (const HscDevice& h : g_devices) out.push_back({ h.vid, h.pid, h.caps, h.eqPresets });
+    ReleaseSRWLockShared(&g_lock);
+    return out;
+}
+
+#ifdef _WIN32
+bool ApplyAsync(HWND hwnd, UINT msg, const std::wstring& key, const std::wstring& pref, int value,
+                const std::vector<std::wstring>& argv) {
+    static const std::wstring exe = FindExe();
+    if (exe.empty() || argv.empty()) return false;
+    std::vector<std::wstring> args = argv;
+    if (TestDevice()) args.push_back(L"--test-device");
+    auto* r = new ApplyResult{ key, pref, value, false, headset_settings::CommandLine(exe, args), L"" };
+    auto* job = new ApplyJob{ hwnd, msg, r };
+    HANDLE t = CreateThread(nullptr, 0, ApplyThread, job, 0, nullptr);
+    if (!t) { delete r; delete job; return false; }
+    CloseHandle(t);
+    return true;
+}
+#endif
+
+}  // namespace hsc

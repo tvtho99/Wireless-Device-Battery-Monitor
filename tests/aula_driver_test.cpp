@@ -118,9 +118,18 @@ int main() {
     assert(ctx.out[1].key == L"aula:3554:FA09:8&dddd");
     assert(ctx.out[0].key != ctx.out[1].key);
     assert(ctx.out[0].percent == 50 && !ctx.out[0].charging);
-    assert(ctx.out[1].percent == 70 && ctx.out[1].charging);
+    assert(ctx.out[1].percent == -1 && ctx.out[1].charging);
     assert(ctx.out[0].kind == DeviceKind::Keyboard && ctx.out[1].kind == DeviceKind::Keyboard);
     assert(ctx.IsClaimed(0x3554, 0xFA09));
+
+    // Charging at 100% keeps its 100% reading (fully charged).
+    auto fullCharge = Collection(L"1000");
+    ctx = {};
+    ctx.colls = { fullCharge };
+    reports = { { fullCharge.path, { { 0x07, Reply(0x07, 1) }, { 0x4A, Reply(0x4A, 100, 0x10) } } } };
+    PollAula(ctx);
+    assert(ctx.out.size() == 1);
+    assert(ctx.out[0].percent == 100 && ctx.out[0].charging);
 
     // Silence resends the battery request every ~1.3 s within the 4 s deadline, then skips the path
     // on the next poll.
